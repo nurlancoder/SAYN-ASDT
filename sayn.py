@@ -16,6 +16,9 @@ import subprocess
 import logging
 import json
 import csv
+import html
+import ipaddress
+import secrets
 import re
 import ssl
 import time
@@ -55,6 +58,10 @@ COMMON_TECH_SIGNATURES = {
     'PHP': ['X-Powered-By: PHP'],
 }
 
+TLS_PORT = 443
+TLS_TIMEOUT = 5
+MAX_RECURSION_DEPTH = 2
+
 TAKEOVER_SIGNATURES = {
     's3.amazonaws.com': 'AWS S3',
     'github.io': 'GitHub Pages',
@@ -72,10 +79,10 @@ def print_banner():
     """Display the SAYN banner"""
     banner = f"""{Fore.CYAN}
   ____    _    __   ___   _ 
- / ___|  / \   \ \ / / \ | |
- \___ \ / _ \   \ V /|  \| |
-  ___) / ___ \   | | | |\  |
- |____/_/   \_\  |_| |_| \_|
+ / ___|  / \\   \\ \\ / / \\ | |
+ \\___ \\ / _ \\   \\ V /|  \\| |
+  ___) / ___ \\   | | | |\\  |
+ |____/_/   \\_\\  |_| |_| \\_|
 {Style.RESET_ALL}
 {Fore.GREEN}[+] SAYN v{VERSION} - Advanced Subdomain Discovery Tool{Style.RESET_ALL}
 {Fore.YELLOW}[+] Powered by M.Nurlan{Style.RESET_ALL}
@@ -112,12 +119,22 @@ class DNSResolver:
         self.resolver = dns.resolver.Resolver()
         if dns_server:
             self.resolver.nameservers = [dns_server]
+        self.use_custom_server = bool(dns_server)
         self.retries = retries
+    
+    def _query_custom_server(self, subdomain: str) -> str:
+        """Resolve through the configured DNS server (IPv4 first, then IPv6)"""
+        try:
+            return self.resolver.resolve(subdomain, 'A')[0].to_text()
+        except dns.resolver.NoAnswer:
+            return self.resolver.resolve(subdomain, 'AAAA')[0].to_text()
     
     async def resolve_ip(self, subdomain: str, loop) -> Optional[str]:
         """Resolve subdomain to IP address"""
         for attempt in range(self.retries):
             try:
+                if self.use_custom_server:
+                    return await loop.run_in_executor(None, self._query_custom_server, subdomain)
                 info = await loop.getaddrinfo(subdomain, None)
                 return info[0][4][0]
             except Exception:
@@ -148,7 +165,11 @@ class DNSResolver:
 # ==========================================
 # CERTIFICATE TRANSPARENCY
 # ==========================================
-async def fetch_crtsh(domain: str, http_timeout: int, logger) -> Set[str]:
+def is_in_scope(name: str, domain: str) -> bool:
+    """True for the domain itself and its subdomains, but not for look-alikes"""
+    return name == domain or name.endswith(f".{domain}")
+
+async def fetch_crtsh(domain: str, http_timeout: int, logger, proxy: Optional[str] = None) -> Set[str]:
     """Fetch subdomains from crt.sh"""
     logger.info(f"Searching Certificate Transparency logs for {domain}...")
     url = f"https://crt.sh/?q=%.{domain}&output=json"
@@ -157,7 +178,7 @@ async def fetch_crtsh(domain: str, http_timeout: int, logger) -> Set[str]:
     timeout = aiohttp.ClientTimeout(total=http_timeout)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url) as resp:
+            async with session.get(url, proxy=proxy) as resp:
                 if resp.status != 200:
                     logger.warning(f"crt.sh returned HTTP {resp.status}")
                     return subs
@@ -167,7 +188,7 @@ async def fetch_crtsh(domain: str, http_timeout: int, logger) -> Set[str]:
                     names = entry.get("name_value", "")
                     for sub in names.split("\n"):
                         sub = sub.strip().lower()
-                        if sub and sub.endswith(domain) and '*' not in sub:
+                        if is_in_scope(sub, domain) and '*' not in sub:
                             subs.add(sub)
                 
                 logger.info(f"{Fore.GREEN}Found {len(subs)} subdomains from crt.sh{Style.RESET_ALL}")
@@ -180,8 +201,9 @@ async def fetch_crtsh(domain: str, http_timeout: int, logger) -> Set[str]:
 # HTTP PROBING & TECHNOLOGY DETECTION
 # ==========================================
 class HTTPProber:
-    def __init__(self, timeout: int = 5, user_agent: str = None):
+    def __init__(self, timeout: int = 5, user_agent: str = None, proxy: Optional[str] = None):
         self.timeout = timeout
+        self.proxy = proxy
         self.user_agent = user_agent or "SAYN/2.0 (Security Scanner)"
     
     async def probe_http(self, subdomain: str) -> Dict:
@@ -202,7 +224,7 @@ class HTTPProber:
             for protocol in ['https', 'http']:
                 url = f"{protocol}://{subdomain}"
                 try:
-                    async with session.get(url, allow_redirects=True, ssl=False) as resp:
+                    async with session.get(url, allow_redirects=True, ssl=False, proxy=self.proxy) as resp:
                         status = resp.status
                         content = await resp.text()
                         
@@ -273,9 +295,49 @@ async def scan_ports(subdomain: str, ip: str, ports: List[int] = COMMON_PORTS) -
     return open_ports
 
 # ==========================================
+# TLS CERTIFICATE CHECK
+# ==========================================
+async def check_certificate(subdomain: str, ip: str, port: int = TLS_PORT,
+                            context: Optional[ssl.SSLContext] = None) -> Optional[Dict]:
+    """Validate the TLS certificate of a host. Returns None if there is no TLS service."""
+    context = context or ssl.create_default_context()
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(ip, port, ssl=context, server_hostname=subdomain),
+            timeout=TLS_TIMEOUT
+        )
+    except ssl.SSLCertVerificationError as e:
+        return {'valid': False, 'error': e.verify_message}
+    except ssl.SSLError as e:
+        return {'valid': False, 'error': e.reason or str(e)}
+    except (OSError, asyncio.TimeoutError):
+        return None
+    
+    try:
+        tls = writer.get_extra_info('ssl_object')
+        cert = tls.getpeercert()
+        expires = ssl.cert_time_to_seconds(cert['notAfter'])
+        issuer = dict(pair for rdn in cert.get('issuer', ()) for pair in rdn)
+        return {
+            'valid': True,
+            'issuer': issuer.get('organizationName') or issuer.get('commonName', 'Unknown'),
+            'expires': datetime.fromtimestamp(expires).strftime('%Y-%m-%d'),
+            'days_left': int((expires - time.time()) // 86400),
+            'tls_version': tls.version()
+        }
+    finally:
+        writer.close()
+
+def describe_certificate(cert: Dict) -> str:
+    """One-line summary of a certificate check"""
+    if not cert['valid']:
+        return f"invalid ({cert['error']})"
+    return f"{cert['issuer']}, expires {cert['expires']} ({cert['days_left']} days), {cert['tls_version']}"
+
+# ==========================================
 # SUBDOMAIN TAKEOVER DETECTION
 # ==========================================
-async def check_takeover(subdomain: str, logger) -> Optional[str]:
+async def check_takeover(subdomain: str, logger, proxy: Optional[str] = None) -> Optional[str]:
     """Check for potential subdomain takeover vulnerability"""
     try:
         resolver = dns.resolver.Resolver()
@@ -291,7 +353,7 @@ async def check_takeover(subdomain: str, logger) -> Optional[str]:
                     if signature in cname_target:
                         try:
                             async with aiohttp.ClientSession() as session:
-                                async with session.get(f"http://{subdomain}", timeout=aiohttp.ClientTimeout(total=3)) as resp:
+                                async with session.get(f"http://{subdomain}", timeout=aiohttp.ClientTimeout(total=3), proxy=proxy) as resp:
                                     content = await resp.text()
                                     error_msgs = ['not found', 'no such app', 'is not configured', 'NoSuchBucket']
                                     if any(msg.lower() in content.lower() for msg in error_msgs):
@@ -313,7 +375,7 @@ class SubdomainScanner:
         self.args = args
         self.logger = logger
         self.dns_resolver = DNSResolver(args.dns_server, args.retries)
-        self.http_prober = HTTPProber(args.timeout, args.user_agent)
+        self.http_prober = HTTPProber(args.timeout, args.user_agent, args.proxy)
         self.results = []
         self.stats = defaultdict(int)
         self.start_time = time.time()
@@ -357,15 +419,18 @@ class SubdomainScanner:
             open_ports = await scan_ports(subdomain, ip)
             result['open_ports'] = open_ports
         
+        if self.args.ssl and ip:
+            result['certificate'] = await check_certificate(subdomain, ip)
+        
         if self.args.takeover:
-            takeover = await check_takeover(subdomain, self.logger)
+            takeover = await check_takeover(subdomain, self.logger, self.args.proxy)
             result['takeover_risk'] = takeover
         
         return result
     
     async def run_crtsh(self, domain: str) -> List[str]:
         """Run crt.sh enumeration"""
-        subs = await fetch_crtsh(domain, self.args.timeout, self.logger)
+        subs = await fetch_crtsh(domain, self.args.timeout, self.logger, self.args.proxy)
         return list(subs)
     
     async def run_bruteforce(self, domain: str, wordlist_path: str) -> List[str]:
@@ -390,6 +455,44 @@ class SubdomainScanner:
             self.logger.error(f"Error during brute-force: {e}")
             return []
     
+    async def has_wildcard_dns(self, parent: str) -> bool:
+        """True if any random name under the parent resolves"""
+        probe = f"{secrets.token_hex(8)}.{parent}"
+        loop = asyncio.get_running_loop()
+        return await self.dns_resolver.resolve_ip(probe, loop) is not None
+    
+    async def run_recursive(self, resolved: List[Tuple], wordlist_path: str, domain: str) -> List[Tuple]:
+        """Brute-force below the subdomains that were already found"""
+        try:
+            with open(wordlist_path, 'r', encoding='utf-8') as f:
+                words = [w.strip() for w in f if w.strip()]
+        except OSError as e:
+            self.logger.error(f"Cannot read wordlist: {e}")
+            return []
+        
+        known = {sub for sub, _ in resolved}
+        parents = sorted(sub for sub, ip in resolved if ip and sub != domain)
+        found = []
+        
+        for depth in range(1, MAX_RECURSION_DEPTH + 1):
+            level = []
+            for parent in parents:
+                if await self.has_wildcard_dns(parent):
+                    self.logger.info(f"Skipping {parent}: wildcard DNS")
+                    continue
+                candidates = [f"{w}.{parent}" for w in words if f"{w}.{parent}" not in known]
+                hits = await self.resolve_list(candidates, f"Recursive {parent}")
+                level.extend((sub, ip) for sub, ip in hits if ip)
+            
+            found.extend(level)
+            known.update(sub for sub, _ in level)
+            parents = sorted(sub for sub, _ in level)
+            if not parents:
+                break
+        
+        self.logger.info(f"{Fore.GREEN}Found {len(found)} subdomains recursively{Style.RESET_ALL}")
+        return found
+    
     async def scan(self, domain: str):
         """Main scanning orchestrator"""
         all_subdomains = set()
@@ -411,6 +514,11 @@ class SubdomainScanner:
         
         self.logger.info(f"Resolving {len(all_subdomains)} unique subdomains...")
         resolved = await self.resolve_list(list(all_subdomains), "Resolving all")
+        
+        if self.args.recursive:
+            recursive_subs = await self.run_recursive(resolved, self.args.wordlist, domain)
+            resolved = [*resolved, *recursive_subs]
+            self.stats['recursive'] = len(recursive_subs)
         
         for subdomain, ip in resolved:
             if not ip:
@@ -463,6 +571,10 @@ class SubdomainScanner:
         if result.get('open_ports'):
             port_str = f" Ports: {','.join(map(str, result['open_ports'][:5]))}"
         
+        cert_str = ''
+        if result.get('certificate'):
+            cert_str = f" TLS: {describe_certificate(result['certificate'])}"
+        
         if result.get('https_status') == 200 or result.get('http_status') == 200:
             color = Fore.GREEN
             symbol = '✓'
@@ -473,7 +585,7 @@ class SubdomainScanner:
             color = Fore.WHITE
             symbol = '→'
         
-        print(f"{color}{symbol} {subdomain}{Style.RESET_ALL} → {ip} {status_str}{tech_str}{port_str}{takeover_str}")
+        print(f"{color}{symbol} {subdomain}{Style.RESET_ALL} → {ip} {status_str}{tech_str}{port_str}{cert_str}{takeover_str}")
     
     def generate_summary(self):
         """Display scan summary"""
@@ -490,6 +602,7 @@ class SubdomainScanner:
         print(f"  - From crt.sh:         {self.stats.get('crtsh', 0)}")
         print(f"  - From brute-force:    {self.stats.get('bruteforce', 0)}")
         print(f"  - From AXFR:           {self.stats.get('axfr', 0)}")
+        print(f"  - From recursion:      {self.stats.get('recursive', 0)}")
         print(f"Scan Duration:           {duration}")
         print(f"{'=' * 60}\n")
     
@@ -517,7 +630,7 @@ class SubdomainScanner:
     
     def save_txt(self, filename: str):
         """Save as plain text"""
-        with open(filename, 'w') as f:
+        with open(filename, 'w', encoding='utf-8') as f:
             f.write(f"SAYN Scan Results - {datetime.now()}\n")
             f.write(f"Target: {self.args.url}\n")
             f.write("=" * 80 + "\n\n")
@@ -535,6 +648,8 @@ class SubdomainScanner:
                     f.write(f"  Technologies: {', '.join(result['technologies'])}\n")
                 if result.get('open_ports'):
                     f.write(f"  Open Ports: {', '.join(map(str, result['open_ports']))}\n")
+                if result.get('certificate'):
+                    f.write(f"  Certificate: {describe_certificate(result['certificate'])}\n")
                 if result.get('takeover_risk'):
                     f.write(f"  ⚠ Takeover Risk: {result['takeover_risk']}\n")
                 f.write("\n")
@@ -552,7 +667,7 @@ class SubdomainScanner:
             'subdomains': self.results
         }
         
-        with open(filename, 'w') as f:
+        with open(filename, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2)
     
     def save_csv(self, filename: str):
@@ -560,9 +675,9 @@ class SubdomainScanner:
         if not self.results:
             return
         
-        with open(filename, 'w', newline='') as f:
+        with open(filename, 'w', newline='', encoding='utf-8') as f:
             fieldnames = ['subdomain', 'ip', 'http_status', 'https_status', 
-                         'technologies', 'open_ports', 'takeover_risk']
+                         'technologies', 'open_ports', 'certificate', 'takeover_risk']
             writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
             
             writer.writeheader()
@@ -572,6 +687,8 @@ class SubdomainScanner:
                     row['technologies'] = ', '.join(row['technologies'])
                 if 'open_ports' in row:
                     row['open_ports'] = ', '.join(map(str, row['open_ports']))
+                if row.get('certificate'):
+                    row['certificate'] = describe_certificate(row['certificate'])
                 writer.writerow(row)
     
     def save_html(self, filename: str):
@@ -645,6 +762,7 @@ class SubdomainScanner:
                     <th>Status</th>
                     <th>Technologies</th>
                     <th>Ports</th>
+                    <th>Certificate</th>
                     <th>Risks</th>
                 </tr>
             </thead>
@@ -671,17 +789,24 @@ class SubdomainScanner:
                 for port in result['open_ports']:
                     port_html += f'<span class="badge badge-warning">{port}</span>'
             
+            cert_html = ''
+            if result.get('certificate'):
+                cert = result['certificate']
+                badge = 'badge-success' if cert['valid'] else 'badge-danger'
+                cert_html = f'<span class="badge {badge}">{html.escape(describe_certificate(cert))}</span>'
+            
             risk_html = ''
             if result.get('takeover_risk'):
                 risk_html = f'<span class="badge badge-danger">⚠ {result["takeover_risk"]}</span>'
             
             html_template += f"""
                 <tr>
-                    <td>{subdomain}</td>
+                    <td>{html.escape(subdomain)}</td>
                     <td>{ip}</td>
                     <td>{status_html if status_html else 'N/A'}</td>
                     <td>{tech_html if tech_html else 'N/A'}</td>
                     <td>{port_html if port_html else 'N/A'}</td>
+                    <td>{cert_html if cert_html else 'N/A'}</td>
                     <td>{risk_html if risk_html else 'N/A'}</td>
                 </tr>
 """
@@ -713,7 +838,7 @@ class SubdomainScanner:
 </body>
 </html>"""
         
-        with open(filename, 'w') as f:
+        with open(filename, 'w', encoding='utf-8') as f:
             f.write(html_template)
 
 # ==========================================
@@ -754,13 +879,13 @@ LinkedIn: www.linkedin.com/in/nurlan-məmmədli-b6a55b308
     discovery.add_argument("--crt-only", action="store_true", help="Only fetch from Certificate Transparency")
     discovery.add_argument("--brute-only", action="store_true", help="Only perform brute-force discovery")
     discovery.add_argument("--axfr", action="store_true", help="Attempt DNS zone transfer (AXFR)")
-    discovery.add_argument("--recursive", action="store_true", help="Enable recursive subdomain discovery")
+    discovery.add_argument("--recursive", action="store_true", help="Brute-force below found subdomains (requires --wordlist)")
     
     analysis = parser.add_argument_group('Analysis Options')
     analysis.add_argument("--probe", action="store_true", help="Check HTTP/HTTPS availability and status codes")
     analysis.add_argument("--tech", dest="probe", action="store_true", help="Detect web technologies (alias for --probe)")
     analysis.add_argument("--ports", action="store_true", help="Scan common ports")
-    analysis.add_argument("--ssl", action="store_true", help="Analyze SSL/TLS certificates")
+    analysis.add_argument("--ssl", action="store_true", help="Validate TLS certificates on port 443")
     analysis.add_argument("--takeover", action="store_true", help="Check for potential subdomain takeovers")
     analysis.add_argument("--full-scan", action="store_true", help="Enable all analysis features")
     
@@ -782,11 +907,11 @@ LinkedIn: www.linkedin.com/in/nurlan-məmmədli-b6a55b308
     filtering = parser.add_argument_group('Filtering Options')
     filtering.add_argument("--filter", help="Only show subdomains matching pattern")
     filtering.add_argument("--exclude", help="Exclude subdomains matching pattern")
-    filtering.add_argument("--alive-only", action="store_true", help="Only show subdomains with active HTTP/HTTPS")
+    filtering.add_argument("--alive-only", action="store_true", help="Leave out subdomains that do not resolve")
     
     advanced = parser.add_argument_group('Advanced Options')
     advanced.add_argument("--user-agent", help="Custom User-Agent header")
-    advanced.add_argument("--proxy", help="Use proxy (http://proxy:port)")
+    advanced.add_argument("--proxy", help="HTTP proxy for web requests (http://host:port)")
     
     args = parser.parse_args()
     
@@ -805,6 +930,23 @@ LinkedIn: www.linkedin.com/in/nurlan-məmmədli-b6a55b308
     if args.brute_only and not args.wordlist:
         logger.error("--brute-only requires --wordlist")
         return
+    
+    if args.recursive and (args.crt_only or not args.wordlist):
+        logger.error("--recursive requires --wordlist and cannot be used with --crt-only")
+        return
+    
+    if args.dns_server:
+        try:
+            ipaddress.ip_address(args.dns_server)
+        except ValueError:
+            logger.error("--dns-server must be an IP address")
+            return
+    
+    if args.proxy:
+        if not args.proxy.startswith(('http://', 'https://')):
+            logger.error("--proxy must start with http:// or https://")
+            return
+        logger.warning("--proxy covers web requests only; DNS, port and certificate checks connect directly")
     
     domain = args.url.strip().lower()
     logger.info(f"Starting scan on: {Fore.CYAN}{domain}{Style.RESET_ALL}")

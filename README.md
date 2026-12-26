@@ -11,12 +11,14 @@
 - Certificate Transparency logs through crt.sh
 - DNS brute force with your own wordlist
 - DNS zone transfer (AXFR) attempts
+- Recursive brute force below the subdomains already found, up to two levels, skipping wildcard DNS
 
 **Analysis**
 
 - HTTP and HTTPS probing with status codes
 - Basic technology fingerprinting from headers and page content
 - Port check: 80, 443, 3000, 5000, 8000, 8080, 8443, 8888
+- TLS certificate check: validity, issuer, expiry date and protocol version
 - Possible subdomain takeover, based on records that point to AWS S3, GitHub Pages, Heroku, Azure, Shopify, Tumblr or WordPress.com
 
 **Output**
@@ -49,6 +51,9 @@ python3 sayn.py -u example.com -w wordlist.txt --full-scan -o report.html --form
 # Only hosts that contain "api", as CSV
 python3 sayn.py -u example.com --probe --filter api -o api.csv --format csv
 
+# Check certificates, looking for nested subdomains too
+python3 sayn.py -u example.com -w wordlist.txt --recursive --ssl
+
 # Slower scan through a specific DNS server
 python3 sayn.py -u example.com --dns-server 1.1.1.1 --concurrency 10 --delay 500
 ```
@@ -62,23 +67,34 @@ python3 sayn.py -u example.com --dns-server 1.1.1.1 --concurrency 10 --delay 500
 | `--crt-only` | Skip brute force | |
 | `--brute-only` | Skip crt.sh (needs `--wordlist`) | |
 | `--axfr` | Attempt a zone transfer | |
+| `--recursive` | Brute-force below found subdomains (needs `--wordlist`) | |
 | `--probe`, `--tech` | HTTP/HTTPS probing and technology detection | |
 | `--ports` | Check common ports | |
+| `--ssl` | Validate TLS certificates on port 443 | |
 | `--takeover` | Check for possible takeovers | |
-| `--full-scan` | Turn on all of the checks above | |
+| `--full-scan` | `--axfr`, `--probe`, `--ports`, `--ssl` and `--takeover` together | |
 | `--concurrency` | Maximum parallel DNS lookups | `50` |
 | `--timeout` | HTTP timeout in seconds | `5` |
 | `--retries` | DNS retries | `2` |
 | `--delay` | Delay before each DNS lookup, in ms | `0` |
 | `--dns-server` | Custom DNS server IP | |
 | `--user-agent` | Custom User-Agent header | |
+| `--proxy` | HTTP proxy for web requests, e.g. `http://127.0.0.1:8080` | |
 | `--filter`, `--exclude` | Keep or drop subdomains containing this text | |
 | `--alive-only` | Leave out subdomains that do not resolve | |
 | `-o`, `--output` | Save results to a file | |
 | `--format` | `txt`, `json`, `csv` or `html` | `txt` |
 | `--verbose`, `--quiet`, `--no-color` | Terminal output | |
 
-`--proxy`, `--recursive` and `--ssl` are accepted but not implemented yet, so they currently have no effect.
+`--proxy` covers crt.sh, HTTP probing and the takeover check. DNS lookups, port checks and certificate checks still connect directly, so it does not hide your address.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+The tests run offline against local servers. The certificate tests need `openssl` and are skipped without it.
 
 ## Limitations
 
